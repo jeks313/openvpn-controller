@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -96,8 +97,14 @@ func main() {
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
 
+	vpn := NewOpenVPN("")
+
+	// SIGTERM is how a pod is stopped. Without handling it the controller,
+	// PID 1, exits at once and the kernel kills openvpn mid-session: no down
+	// script, so its DCO device, routes and DNS outlive it, and the next
+	// session comes up as tun1 (2026-12-08). Stop openvpn first.
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	defer func() {
 		signal.Stop(c)
@@ -109,6 +116,9 @@ func main() {
 		case <-c:
 			cancel()
 			log.Info("interrupt, shutting down ...")
+			if err := vpn.Stop(4 * time.Second); err != nil {
+				log.Error("stop openvpn", "error", err)
+			}
 			if err := srv.Shutdown(ctx); err != nil {
 				log.Error("shutdown", "error", err)
 			}
@@ -123,7 +133,6 @@ func main() {
 
 	checks = append(checks, sandboxPing, sandboxDNS)
 
-	vpn := NewOpenVPN("")
 	vpn.healthy = func() bool { return sandboxPing.Active }
 	display, err := NewDisplay("templates/openvpn.html")
 
