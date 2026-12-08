@@ -3,13 +3,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
+
+// replaceAfter is how long a session must have been up before a failing
+// health check counts against it. A session still negotiating is not stalled.
+const replaceAfter = time.Minute
 
 // Credentials are used to connect to the VPN. Username and password must go in "filename", OTP is
 // provided at run time
@@ -47,6 +55,14 @@ type OpenVPN struct {
 	running    bool
 	cmd        *exec.Cmd
 	wait       error
+
+	// healthy reports whether the tunnel's checks pass. A connect request
+	// while a session is running replaces that session when this is false,
+	// instead of being refused: a stalled openvpn that never exits otherwise
+	// blocks every reconnect until someone kills it by hand (2026-12-02).
+	healthy func() bool
+	started time.Time
+	done    chan struct{}
 }
 
 // NewOpenVPN creates the struct
@@ -67,8 +83,15 @@ func (o *OpenVPN) Wait() {
 // Start starts the opepnvpn process and provides the authentication and otp code
 func (o *OpenVPN) Start(otp string) error {
 	if o.cmd != nil || o.running {
-		slog.Info("process already running")
-		return nil
+		if o.healthy == nil || o.healthy() || time.Since(o.started) < replaceAfter {
+			slog.Info("process already running")
+			return nil
+		}
+		slog.Warn("process running but tunnel checks failing; replacing it",
+			"up", time.Since(o.started).Round(time.Second))
+		if err := o.Stop(30 * time.Second); err != nil {
+			return err
+		}
 	}
 	cmd := exec.Command("./expect.sh")
 	o.cmd = cmd
@@ -148,9 +171,64 @@ func (o *OpenVPN) Start(otp string) error {
 
 	}(reader, "CHALLENGE: One Time Password ", otp)
 
+	done := make(chan struct{})
+	o.done = done
+	o.started = time.Now()
 	go func() {
 		o.Wait()
+		close(done)
 	}()
 
 	return err
+}
+
+// Stop ends the running session and waits for it to exit. openvpn gets
+// SIGTERM directly so it runs its down script and gives the work DNS back;
+// signalling expect instead would hang up the pty, which openvpn treats as
+// SIGHUP, a restart that waits for a fresh one-time password.
+func (o *OpenVPN) Stop(timeout time.Duration) error {
+	done := o.done
+	if done == nil {
+		return nil
+	}
+	n := signalByName("openvpn", syscall.SIGTERM)
+	slog.Info("sent SIGTERM to openvpn", "processes", n)
+	select {
+	case <-done:
+		return nil
+	case <-time.After(timeout):
+	}
+	slog.Warn("openvpn ignored SIGTERM; killing it", "timeout", timeout)
+	signalByName("openvpn", syscall.SIGKILL)
+	if cmd := o.cmd; cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(5 * time.Second):
+		return errors.New("openvpn session did not exit")
+	}
+}
+
+// signalByName sends sig to every process whose command name is name and
+// returns how many it signalled. The pod has its own PID namespace, so this
+// only ever sees the controller's own children.
+func signalByName(name string, sig syscall.Signal) int {
+	comms, _ := filepath.Glob("/proc/[0-9]*/comm")
+	n := 0
+	for _, c := range comms {
+		b, err := os.ReadFile(c)
+		if err != nil || strings.TrimSpace(string(b)) != name {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(filepath.Base(filepath.Dir(c)), "%d", &pid); err != nil {
+			continue
+		}
+		if syscall.Kill(pid, sig) == nil {
+			n++
+		}
+	}
+	return n
 }

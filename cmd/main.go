@@ -124,6 +124,7 @@ func main() {
 	checks = append(checks, sandboxPing, sandboxDNS)
 
 	vpn := NewOpenVPN("")
+	vpn.healthy = func() bool { return sandboxPing.Active }
 	display, err := NewDisplay("templates/openvpn.html")
 
 	if err != nil {
