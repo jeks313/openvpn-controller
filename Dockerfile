@@ -7,7 +7,7 @@
 # runs on the host network and talks to the host's systemd-resolved over the
 # mounted D-Bus socket, so the work domain resolves on spiff exactly as it did
 # when openvpn ran there directly. Arch's openvpn is the same build as the host.
-FROM docker.io/library/golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+FROM docker.io/library/golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
